@@ -24,13 +24,26 @@ from aiogram.fsm.state import State, StatesGroup
 
 router = Router()
 
+# Qorilar. Kalit users.qari ustunida saqlanadi — mavjud kalitlarni o'zgartirmang, faqat yangisini qo'shing.
+#   full      — to'liq suralar manzili (001.mp3 ... 114.mp3)
+#   ayah_api  — alquran.cloud'dagi oyatma-oyat nashr
+#   ayah_url  — oyatma-oyat fayllarning to'g'ridan-to'g'ri manzili
+# ayah_* bo'lmasa, qorining oyatma-oyat yozuvi yo'q: oyat DEFAULT_QARI ovozida beriladi va bu yozib qo'yiladi
+DEFAULT_QARI = 'alafasy'
+QARIS = {
+    'alafasy': {'name': "Mishary Rashid Alafasy", 'full': 'https://server8.mp3quran.net/afs/', 'ayah_api': 'ar.alafasy'},
+    'husary': {'name': "Mahmud Xalil al-Husayri", 'full': 'https://server13.mp3quran.net/husr/', 'ayah_api': 'ar.husary'},
+    'abdulbasit': {'name': "Abdulbosit Abdussomad", 'full': 'https://server7.mp3quran.net/basit/', 'ayah_api': 'ar.abdulbasitmurattal'},
+    'minshawi': {'name': "Muhammad Siddiq Minshaviy", 'full': 'https://server10.mp3quran.net/minsh/', 'ayah_api': 'ar.minshawi'},
+    'ghamdi': {'name': "Sa'd al-G'omidiy", 'full': 'https://cdn.mp3quran.net/audio/saad-ghamdi/r1/',
+               'ayah_url': 'https://everyayah.com/data/Ghamadi_40kbps/{surah:03d}{verse:03d}.mp3'},
+    'alijon': {'name': "Alijon qori", 'full': 'https://cdn.mp3quran.net/audio/alijon-hamdan/r1/'},
+}
+
 def get_qari_inline_keyboard(script):
     text = "🎙 **O'zingizga ma'qul Qorini tanlang:**" if script == 'latin' else "🎙 **Ўзингизга маъқул Қорини танланг:**"
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎙 Mishary Rashid Alafasy", callback_data="set_qari:alafasy")],
-        [InlineKeyboardButton(text="🎙 Mahmud Xalil al-Husayri", callback_data="set_qari:husary")],
-        [InlineKeyboardButton(text="🎙 Abdulbosit Abdussomad", callback_data="set_qari:abdulbasit")],
-        [InlineKeyboardButton(text="🎙 Muhammad Siddiq Minshaviy", callback_data="set_qari:minshawi")]
+        [InlineKeyboardButton(text=f"🎙 {qari['name']}", callback_data=f"set_qari:{code}")] for code, qari in QARIS.items()
     ])
     return text, kb
 
@@ -440,16 +453,10 @@ async def full_surah_callback(call: CallbackQuery):
     surah_info = await get_surah_info(surah_id, script)
     
     if surah_info:
-        FULL_QARI_MAP = {
-            'alafasy': ('Mishary Rashid Alafasy', 'https://server8.mp3quran.net/afs/'),
-            'husary': ('Mahmud Xalil al-Husayri', 'https://server13.mp3quran.net/husr/'),
-            'abdulbasit': ('Abdulbosit Abdussomad', 'https://server7.mp3quran.net/basit/'),
-            'minshawi': ('Muhammad Siddiq Minshaviy', 'https://server10.mp3quran.net/minsh/')
-        }
-        
-        qari_name, base_url = FULL_QARI_MAP.get(qari_code, FULL_QARI_MAP['alafasy'])
+        qari = QARIS.get(qari_code, QARIS[DEFAULT_QARI])
+        qari_name = qari['name']
         padded_id = str(surah_id).zfill(3)
-        audio_url = f"{base_url}{padded_id}.mp3"
+        audio_url = f"{qari['full']}{padded_id}.mp3"
         name = surah_info.get('surah_name_uz', surah_info.get('name_uz', f"{surah_id}-sura"))
         
         msg = f"🎧 **{name}** (To'liq)\n🎙 {qari_name}" if script == 'latin' else f"🎧 **{name}** (Тўлиқ)\n🎙 {qari_name}"
@@ -483,19 +490,27 @@ async def play_audio_callback(call: CallbackQuery):
     qari_code = await get_user_qari(call.from_user.id)
     _, surah_id, verse_id = call.data.split(":")
     
-    QARI_MAP = {
-        'alafasy': 'ar.alafasy',
-        'husary': 'ar.husary',
-        'abdulbasit': 'ar.abdulbasitmurattal',
-        'minshawi': 'ar.minshawi'
-    }
-    
-    api_qari = QARI_MAP.get(qari_code, 'ar.alafasy')
-    url = f"https://api.alquran.cloud/v1/ayah/{surah_id}:{verse_id}/{api_qari}"
-    
+    qari = QARIS.get(qari_code, QARIS[DEFAULT_QARI])
+    note = ""
+    if 'ayah_api' not in qari and 'ayah_url' not in qari:
+        default = QARIS[DEFAULT_QARI]
+        note = (f"\n\nℹ️ {qari['name']} — oyatma-oyat yozuv yo'q, shuning uchun {default['name']} o'qidi. "
+                f"To'liq surani {qari['name']} ovozida tinglashingiz mumkin.") if script == 'latin' else (
+                f"\n\nℹ️ {qari['name']} — оятма-оят ёзув йўқ, шунинг учун {default['name']} ўқиди. "
+                f"Тўлиқ сурани {qari['name']} овозида тинглашингиз мумкин.")
+        qari = default
+
     await call.answer("Yuklanmoqda... / Юкланмоқда...", show_alert=False)
-    
+
     try:
+        if 'ayah_url' in qari:
+            audio_url = qari['ayah_url'].format(surah=int(surah_id), verse=int(verse_id))
+            sura_text, oyat_text = ("surasi", "oyat") if script == 'latin' else ("сураси", "оят")
+            caption = f"🎙 {surah_id}-{sura_text}, {verse_id}-{oyat_text}\n\n👉 @al\\_qurani\\_karim\\_bot"
+            await call.message.answer_audio(audio=audio_url, caption=caption, parse_mode="Markdown")
+            return
+
+        url = f"https://api.alquran.cloud/v1/ayah/{surah_id}:{verse_id}/{qari['ayah_api']}"
         async with aiohttp.ClientSession() as session:
             async with session.get(url, timeout=5) as response:
                 if response.status == 200:
@@ -503,7 +518,7 @@ async def play_audio_callback(call: CallbackQuery):
                     audio_url = data['data']['audio']
                     
                     sura_text, oyat_text = ("surasi", "oyat") if script == 'latin' else ("сураси", "оят")
-                    caption = f"🎙 {surah_id}-{sura_text}, {verse_id}-{oyat_text}\n\n👉 @al\\_qurani\\_karim\\_bot"
+                    caption = f"🎙 {surah_id}-{sura_text}, {verse_id}-{oyat_text}{note}\n\n👉 @al\\_qurani\\_karim\\_bot"
                     await call.message.answer_audio(audio=audio_url, caption=caption, parse_mode="Markdown")
                 else:
                     await call.message.answer("Audio topilmadi." if script == 'latin' else "Аудио топилмади.")
