@@ -40,7 +40,7 @@ QARIS = {
                'ayah_url': 'https://everyayah.com/data/Ghamadi_40kbps/{surah:03d}{verse:03d}.mp3'},
     # Oyatlarini o'zimiz Madina mus'hafi bo'yicha bo'lganmiz, ARM serverda turadi
     'alijon': {'name': "Alijon qori", 'full': 'https://cdn.mp3quran.net/audio/alijon-hamdan/r1/',
-               'ayah_url': 'https://158-101-192-53.sslip.io/quran/alijon/{surah:03d}{verse:03d}.mp3', 'ayah_skip': {"5:19", "37:151", "37:152"}},
+               'ayah_url': 'https://158-101-192-53.sslip.io/quran/alijon/{surah:03d}{verse:03d}.mp3', 'ayah_skip': set()},
 }
 
 def get_qari_inline_keyboard(script):
