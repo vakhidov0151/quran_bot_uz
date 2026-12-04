@@ -28,7 +28,8 @@ router = Router()
 #   full      — to'liq suralar manzili (001.mp3 ... 114.mp3)
 #   ayah_api  — alquran.cloud'dagi oyatma-oyat nashr
 #   ayah_url  — oyatma-oyat fayllarning to'g'ridan-to'g'ri manzili
-# ayah_* bo'lmasa, qorining oyatma-oyat yozuvi yo'q: oyat DEFAULT_QARI ovozida beriladi va bu yozib qo'yiladi
+#   ayah_skip — hali eshitib tasdiqlanmagan oyatlar ("sura:oyat")
+# Oyat ayah_skip'da bo'lsa yoki fayli ochilmasa, uni DEFAULT_QARI o'qiydi va bu xabarda yozib qo'yiladi
 DEFAULT_QARI = 'alafasy'
 QARIS = {
     'alafasy': {'name': "Mishary Rashid Alafasy", 'full': 'https://server8.mp3quran.net/afs/', 'ayah_api': 'ar.alafasy'},
@@ -37,7 +38,9 @@ QARIS = {
     'minshawi': {'name': "Muhammad Siddiq Minshaviy", 'full': 'https://server10.mp3quran.net/minsh/', 'ayah_api': 'ar.minshawi'},
     'ghamdi': {'name': "Sa'd al-G'omidiy", 'full': 'https://cdn.mp3quran.net/audio/saad-ghamdi/r1/',
                'ayah_url': 'https://everyayah.com/data/Ghamadi_40kbps/{surah:03d}{verse:03d}.mp3'},
-    'alijon': {'name': "Alijon qori", 'full': 'https://cdn.mp3quran.net/audio/alijon-hamdan/r1/'},
+    # Oyatlarini o'zimiz Madina mus'hafi bo'yicha bo'lganmiz, ARM serverda turadi
+    'alijon': {'name': "Alijon qori", 'full': 'https://cdn.mp3quran.net/audio/alijon-hamdan/r1/',
+               'ayah_url': 'https://158-101-192-53.sslip.io/quran/alijon/{surah:03d}{verse:03d}.mp3', 'ayah_skip': {"5:19", "37:151", "37:152"}},
 }
 
 def get_qari_inline_keyboard(script):
@@ -491,24 +494,26 @@ async def play_audio_callback(call: CallbackQuery):
     _, surah_id, verse_id = call.data.split(":")
     
     qari = QARIS.get(qari_code, QARIS[DEFAULT_QARI])
+    sura_text, oyat_text = ("surasi", "oyat") if script == 'latin' else ("сураси", "оят")
     note = ""
-    if 'ayah_api' not in qari and 'ayah_url' not in qari:
-        default = QARIS[DEFAULT_QARI]
-        note = (f"\n\nℹ️ {qari['name']} — oyatma-oyat yozuv yo'q, shuning uchun {default['name']} o'qidi. "
-                f"To'liq surani {qari['name']} ovozida tinglashingiz mumkin.") if script == 'latin' else (
-                f"\n\nℹ️ {qari['name']} — оятма-оят ёзув йўқ, шунинг учун {default['name']} ўқиди. "
-                f"Тўлиқ сурани {qari['name']} овозида тинглашингиз мумкин.")
-        qari = default
 
     await call.answer("Yuklanmoqda... / Юкланмоқда...", show_alert=False)
 
     try:
-        if 'ayah_url' in qari:
-            audio_url = qari['ayah_url'].format(surah=int(surah_id), verse=int(verse_id))
-            sura_text, oyat_text = ("surasi", "oyat") if script == 'latin' else ("сураси", "оят")
-            caption = f"🎙 {surah_id}-{sura_text}, {verse_id}-{oyat_text}\n\n👉 @al\\_qurani\\_karim\\_bot"
-            await call.message.answer_audio(audio=audio_url, caption=caption, parse_mode="Markdown")
-            return
+        if 'ayah_api' not in qari:
+            if f"{surah_id}:{verse_id}" not in qari.get('ayah_skip', ()):
+                audio_url = qari['ayah_url'].format(surah=int(surah_id), verse=int(verse_id))
+                caption = f"🎙 {surah_id}-{sura_text}, {verse_id}-{oyat_text}\n\n👉 @al\\_qurani\\_karim\\_bot"
+                try:
+                    await call.message.answer_audio(audio=audio_url, caption=caption, parse_mode="Markdown",
+                                                    title=f"{surah_id}:{verse_id}", performer=qari['name'])
+                    return
+                except TelegramBadRequest as e:  # fayl ochilmadi: foydalanuvchi oyatsiz qolmasin
+                    print(f"Oyat audiosi ochilmadi ({audio_url}): {e}")
+            default = QARIS[DEFAULT_QARI]
+            note = (f"\n\nℹ️ Bu oyatni {default['name']} o'qidi: {qari['name']} yozuvi hozircha yo'q.") if script == 'latin' else (
+                    f"\n\nℹ️ Бу оятни {default['name']} ўқиди: {qari['name']} ёзуви ҳозирча йўқ.")
+            qari = default
 
         url = f"https://api.alquran.cloud/v1/ayah/{surah_id}:{verse_id}/{qari['ayah_api']}"
         async with aiohttp.ClientSession() as session:
@@ -516,8 +521,6 @@ async def play_audio_callback(call: CallbackQuery):
                 if response.status == 200:
                     data = await response.json()
                     audio_url = data['data']['audio']
-                    
-                    sura_text, oyat_text = ("surasi", "oyat") if script == 'latin' else ("сураси", "оят")
                     caption = f"🎙 {surah_id}-{sura_text}, {verse_id}-{oyat_text}{note}\n\n👉 @al\\_qurani\\_karim\\_bot"
                     await call.message.answer_audio(audio=audio_url, caption=caption, parse_mode="Markdown")
                 else:
