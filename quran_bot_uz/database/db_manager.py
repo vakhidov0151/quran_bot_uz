@@ -72,6 +72,9 @@ def uz_latin_to_cyrillic(text: str) -> str:
 async def init_user_db():
     """Foydalanuvchilar jadvali va migratsiyalar — bot ishga tushganda BIR marta."""
     async with aiosqlite.connect(USER_DB_PATH) as db:
+        # WAL: o'qish va yozish bir-birini to'smaydi (ko'p foydalanuvchi bir vaqtda bosganda "database is locked" bo'lmaydi).
+        # Ma'lumotga tegmaydi, faqat yozish usulini o'zgartiradi; sozlama faylda saqlanadi
+        await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("""
         CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY,
@@ -84,7 +87,8 @@ async def init_user_db():
         )
         """)
         for col_sql in ("script TEXT DEFAULT 'latin'", "qari TEXT DEFAULT 'alafasy'",
-                        "notify_enabled INTEGER DEFAULT 1", "notify_off TEXT DEFAULT ''"):
+                        "notify_enabled INTEGER DEFAULT 1", "notify_off TEXT DEFAULT ''",
+                        "blocked INTEGER DEFAULT 0"):  # 1 — botni bloklagan, xabar yuborilmaydi
             try:
                 await db.execute(f"ALTER TABLE users ADD COLUMN {col_sql}")
             except aiosqlite.OperationalError:
@@ -181,6 +185,26 @@ async def toggle_notify_prayer(user_id: int, prayer_key: str):
         await db.execute("UPDATE users SET notify_off = ? WHERE user_id = ?", (",".join(sorted(off)), user_id))
         await db.commit()
 
+async def mark_user_blocked(user_id: int):
+    async with aiosqlite.connect(USER_DB_PATH) as db:
+        await db.execute("UPDATE users SET blocked = 1 WHERE user_id = ?", (user_id,))
+        await db.commit()
+
+async def unblock_user(user_id: int):
+    async with aiosqlite.connect(USER_DB_PATH) as db:
+        await db.execute("UPDATE users SET blocked = 0 WHERE user_id = ?", (user_id,))
+        await db.commit()
+
+async def get_blocked_ids():
+    async with aiosqlite.connect(USER_DB_PATH) as db:
+        async with db.execute("SELECT user_id FROM users WHERE COALESCE(blocked, 0) = 1") as cursor:
+            return {r[0] for r in await cursor.fetchall()}
+
+async def get_active_users_count() -> int:
+    async with aiosqlite.connect(USER_DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM users WHERE COALESCE(blocked, 0) = 0") as cursor:
+            return (await cursor.fetchone())[0]
+
 async def save_feedback_message(admin_message_id: int, user_id: int):
     async with aiosqlite.connect(USER_DB_PATH) as db:
         await db.execute("INSERT OR REPLACE INTO feedback_messages (admin_message_id, user_id) VALUES (?, ?)",
@@ -250,6 +274,7 @@ async def get_xatm_reminder_candidates():
         async with db.execute("""
             SELECT x.*, u.latitude, u.longitude, u.script FROM xatm_plans x JOIN users u ON u.user_id = x.user_id
             WHERE x.status = 'active' AND (x.remind_mode != 'off' OR x.snooze_until IS NOT NULL)
+              AND COALESCE(u.blocked, 0) = 0
         """) as cursor:
             return [dict(r) for r in await cursor.fetchall()]
 

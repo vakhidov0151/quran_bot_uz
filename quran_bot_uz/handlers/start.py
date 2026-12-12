@@ -1,11 +1,13 @@
 import math
 import html
+import logging
 import hashlib
 import aiohttp
 import os
 import datetime
 import re
 from config import ADMIN_IDS, NISAB_SOM, PRAYER_NAMES, CITIES
+import prayer_times as PT
 from aiogram import Router, F
 from aiogram.filters import CommandStart, Command
 from aiogram.exceptions import TelegramBadRequest
@@ -23,6 +25,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
 router = Router()
+log = logging.getLogger("start")
 
 # Qorilar. Kalit users.qari ustunida saqlanadi — mavjud kalitlarni o'zgartirmang, faqat yangisini qo'shing.
 #   full      — to'liq suralar manzili (001.mp3 ... 114.mp3)
@@ -290,42 +293,34 @@ async def prayer_times_handler(message: Message):
         return
 
     try:
-        lat = float(location['latitude'])
-        lon = float(location['longitude'])
-        aladhan_url = f"http://api.aladhan.com/v1/timings?latitude={lat}&longitude={lon}&method=99&methodSettings=15.5,null,15&school=1"
-        
-        async with aiohttp.ClientSession() as session:
-            async with session.get(aladhan_url, timeout=8) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    raw_timings = data['data']['timings']
-                    timings = {k: v.split(" ")[0][:5] for k, v in raw_timings.items()}
-                    m_time = datetime.datetime.strptime(timings['Maghrib'], "%H:%M")
-                    m_time += datetime.timedelta(minutes=5)
-                    timings['Maghrib'] = m_time.strftime("%H:%M")
-                    h_date = data['data']['date']['hijri']
-                    
-                    if script == 'latin':
-                        text = (f"🕌 **Namoz vaqtlari** (Joylashuvingiz bo'yicha)\n\n"
-                                f"🗓 Milodiy: {data['data']['date']['readable']}\n"
-                                f"🌙 Hijriy: {h_date['day']} {h_date['month']['en']}, {h_date['year']}-yil\n\n"
-                                f"🌅 Bomdod: {timings['Fajr']}\n🌄 Quyosh: {timings['Sunrise']}\n"
-                                f"☀️ Peshin: {timings['Dhuhr']}\n🌇 Asr: {timings['Asr']}\n"
-                                f"🌆 Shom: {timings['Maghrib']}\n🌃 Xufton: {timings['Isha']}\n\n"
-                                f"👉 @al\\_qurani\\_karim\\_bot")
-                    else:
-                        text = (f"🕌 **Намоз вақтлари** (Жойлашувингиз бўйича)\n\n"
-                                f"🗓 Милодий: {data['data']['date']['readable']}\n"
-                                f"🌙 Ҳижрий: {h_date['day']} {h_date['month']['en']}, {h_date['year']}-йил\n\n"
-                                f"🌅 Бомдод: {timings['Fajr']}\n🌄 Қуёш: {timings['Sunrise']}\n"
-                                f"☀️ Пешин: {timings['Dhuhr']}\n🌇 Аср: {timings['Asr']}\n"
-                                f"🌆 Шом: {timings['Maghrib']}\n🌃 Хуфтон: {timings['Isha']}\n\n"
-                                f"👉 @al\\_qurani\\_karim\\_bot")
-                    await message.answer(text, parse_mode="Markdown")
-                else:
-                    await message.answer("API serverida xatolik yuz berdi." if script == 'latin' else "API серверида хатолик юз берди.")
-    except Exception as e:
-        await message.answer(f"Xatolik: {e}")
+        entry = await PT.today_for(location['latitude'], location['longitude'])
+        if not entry:
+            await message.answer("⏳ Namoz vaqtlarini hozir olib bo'lmadi. Birozdan keyin qayta urinib ko'ring." if script == 'latin'
+                                 else "⏳ Намоз вақтларини ҳозир олиб бўлмади. Бироздан кейин қайта уриниб кўринг.")
+            return
+        timings = entry['timings']  # Shom vaqtiga 5 daqiqa allaqachon qo'shilgan
+        h_date = entry['hijri']
+        if script == 'latin':
+            text = (f"🕌 **Namoz vaqtlari** (Joylashuvingiz bo'yicha)\n\n"
+                    f"🗓 Milodiy: {entry['readable']}\n"
+                    f"🌙 Hijriy: {h_date['day']} {h_date['month']['en']}, {h_date['year']}-yil\n\n"
+                    f"🌅 Bomdod: {timings['Fajr']}\n🌄 Quyosh: {timings['Sunrise']}\n"
+                    f"☀️ Peshin: {timings['Dhuhr']}\n🌇 Asr: {timings['Asr']}\n"
+                    f"🌆 Shom: {timings['Maghrib']}\n🌃 Xufton: {timings['Isha']}\n\n"
+                    f"👉 @al\\_qurani\\_karim\\_bot")
+        else:
+            text = (f"🕌 **Намоз вақтлари** (Жойлашувингиз бўйича)\n\n"
+                    f"🗓 Милодий: {entry['readable']}\n"
+                    f"🌙 Ҳижрий: {h_date['day']} {h_date['month']['en']}, {h_date['year']}-йил\n\n"
+                    f"🌅 Бомдод: {timings['Fajr']}\n🌄 Қуёш: {timings['Sunrise']}\n"
+                    f"☀️ Пешин: {timings['Dhuhr']}\n🌇 Аср: {timings['Asr']}\n"
+                    f"🌆 Шом: {timings['Maghrib']}\n🌃 Хуфтон: {timings['Isha']}\n\n"
+                    f"👉 @al\\_qurani\\_karim\\_bot")
+        await message.answer(text, parse_mode="Markdown")
+    except Exception:
+        log.exception("Namoz vaqtlari tugmasi")
+        await message.answer("❌ Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring." if script == 'latin'
+                             else "❌ Хатолик юз берди. Бироздан кейин қайта уриниб кўринг.")
 
 @router.message(F.text.in_({"🌙 Saharlik / Iftorlik", "🌙 Саҳарлик / Ифторлик"}))
 async def ramadan_times_handler(message: Message):
@@ -339,55 +334,46 @@ async def ramadan_times_handler(message: Message):
         return
 
     try:
-        lat = float(location['latitude'])
-        lon = float(location['longitude'])
-        aladhan_url = f"http://api.aladhan.com/v1/timings?latitude={lat}&longitude={lon}&method=99&methodSettings=15.5,null,15&school=1"
-        
-        async with aiohttp.ClientSession() as session:
-            async with session.get(aladhan_url, timeout=8) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    raw_timings = data['data']['timings']
-                    timings = {k: v.split(" ")[0][:5] for k, v in raw_timings.items()}
-                    
-                    m_time = datetime.datetime.strptime(timings['Maghrib'], "%H:%M")
-                    m_time += datetime.timedelta(minutes=5)
-                    iftorlik_time = m_time.strftime("%H:%M")
-                    saharlik_time = timings['Imsak']
-                    
-                    h_date = data['data']['date']['hijri']
-                    
-                    if script == 'latin':
-                        text = (f"🌙 **Saharlik va Iftorlik vaqtlari**\n"
-                                f"📍 Joylashuvingiz bo'yicha\n"
-                                f"🗓 {data['data']['date']['readable']} ({h_date['day']} {h_date['month']['en']}, {h_date['year']})\n\n"
-                                f"🌅 **Saharlik (Imsak/Ro'za yopish):** {saharlik_time}\n"
-                                f"🌆 **Iftorlik (Shom/Og'iz ochish):** {iftorlik_time}\n\n"
-                                f"🤲 **Saharlik (Ro'za tutish) duosi:**\n"
-                                f"Navaytu an asuma sovma shahri ramazona minal fajri ilal mag'ribi, xolisan lillahi ta'ala. Allohu akbar.\n"
-                                f"_Ma'nosi: Ramazon oyining ro'zasini subhdan to kun botguncha xolis Alloh taolo uchun tutishni niyat qildim. Alloh buyukdir._\n\n"
-                                f"🤲 **Iftorlik (Og'iz ochish) duosi:**\n"
-                                f"Allohumma laka sumtu va bika aamantu va a'layka tavakkaltu va a'laa rizqika aftartu, fag'firliy ma qoddamtu va maa axxortu. Birahmatika ya arhamar rohiymiyn.\n"
-                                f"_Ma'nosi: Ey Alloh, ushbu ro'zamni Sen uchun tutdim va Senga iymon keltirdim va Senga tavakkal qildim va bergan rizqing bilan iftor qildim. Ey mehribonlarning eng mehriboni, mening avvalgi va keyingi gunohlarimni mag'firat qilgil._\n\n"
-                                f"👉 @al\\_qurani\\_karim\\_bot")
-                    else:
-                        text = (f"🌙 **Саҳарлик ва Ифторлик вақтлари**\n"
-                                f"📍 Жойлашувингиз бўйича\n"
-                                f"🗓 {data['data']['date']['readable']} ({h_date['day']} {h_date['month']['en']}, {h_date['year']})\n\n"
-                                f"🌅 **Саҳарлик (Имсак/Рўза ёпиш):** {saharlik_time}\n"
-                                f"🌆 **Ифторлик (Шом/Оғиз очиш):** {iftorlik_time}\n\n"
-                                f"🤲 **Саҳарлик (Рўза тутиш) дуоси:**\n"
-                                f"Навайту ан асума совма шаҳри рамазона минал фажри илал мағриби, холисан лиллаҳи таъала. Аллоҳу акбар.\n"
-                                f"_Маъноси: Рамазон ойининг рўзасини субҳдан то кун ботгунча холис Аллоҳ таоло учун тутишни ният қилдим. Аллоҳ буюкдир._\n\n"
-                                f"🤲 **Ифторлик (Оғиз очиш) дуоси:**\n"
-                                f"Аллоҳумма лака сумту ва бика ааманту ва аълайка таваккалту ва аълаа ризқика афтарту, фағфирлий ма қоддамту ва маа аххорту. Бироҳматика я арҳамар роҳимийн.\n"
-                                f"_Маъноси: Эй Аллоҳ, ушбу рўзамни Сен учун тутдим ва Сенга иймон келтирдим ва Сенга таваккал қилдим ва берган ризқинг билан ифтор қилдим. Эй меҳрибонларнинг энг меҳрибони, менинг аввалги ва кейинги гуноҳларимни мағфират қилгил._\n\n"
-                                f"👉 @al\\_qurani\\_karim\\_bot")
-                    await message.answer(text, parse_mode="Markdown")
-                else:
-                    await message.answer("API serverida xatolik yuz berdi." if script == 'latin' else "API серверида хатолик юз берди.")
-    except Exception as e:
-        await message.answer(f"Xatolik: {e}")
+        entry = await PT.today_for(location['latitude'], location['longitude'])
+        if not entry:
+            await message.answer("⏳ Namoz vaqtlarini hozir olib bo'lmadi. Birozdan keyin qayta urinib ko'ring." if script == 'latin'
+                                 else "⏳ Намоз вақтларини ҳозир олиб бўлмади. Бироздан кейин қайта уриниб кўринг.")
+            return
+        timings = entry['timings']  # Shom vaqtiga 5 daqiqa allaqachon qo'shilgan
+        h_date = entry['hijri']
+        iftorlik_time = timings['Maghrib']
+        saharlik_time = timings['Imsak']
+        if script == 'latin':
+            text = (f"🌙 **Saharlik va Iftorlik vaqtlari**\n"
+                    f"📍 Joylashuvingiz bo'yicha\n"
+                    f"🗓 {entry['readable']} ({h_date['day']} {h_date['month']['en']}, {h_date['year']})\n\n"
+                    f"🌅 **Saharlik (Imsak/Ro'za yopish):** {saharlik_time}\n"
+                    f"🌆 **Iftorlik (Shom/Og'iz ochish):** {iftorlik_time}\n\n"
+                    f"🤲 **Saharlik (Ro'za tutish) duosi:**\n"
+                    f"Navaytu an asuma sovma shahri ramazona minal fajri ilal mag'ribi, xolisan lillahi ta'ala. Allohu akbar.\n"
+                    f"_Ma'nosi: Ramazon oyining ro'zasini subhdan to kun botguncha xolis Alloh taolo uchun tutishni niyat qildim. Alloh buyukdir._\n\n"
+                    f"🤲 **Iftorlik (Og'iz ochish) duosi:**\n"
+                    f"Allohumma laka sumtu va bika aamantu va a'layka tavakkaltu va a'laa rizqika aftartu, fag'firliy ma qoddamtu va maa axxortu. Birahmatika ya arhamar rohiymiyn.\n"
+                    f"_Ma'nosi: Ey Alloh, ushbu ro'zamni Sen uchun tutdim va Senga iymon keltirdim va Senga tavakkal qildim va bergan rizqing bilan iftor qildim. Ey mehribonlarning eng mehriboni, mening avvalgi va keyingi gunohlarimni mag'firat qilgil._\n\n"
+                    f"👉 @al\\_qurani\\_karim\\_bot")
+        else:
+            text = (f"🌙 **Саҳарлик ва Ифторлик вақтлари**\n"
+                    f"📍 Жойлашувингиз бўйича\n"
+                    f"🗓 {entry['readable']} ({h_date['day']} {h_date['month']['en']}, {h_date['year']})\n\n"
+                    f"🌅 **Саҳарлик (Имсак/Рўза ёпиш):** {saharlik_time}\n"
+                    f"🌆 **Ифторлик (Шом/Оғиз очиш):** {iftorlik_time}\n\n"
+                    f"🤲 **Саҳарлик (Рўза тутиш) дуоси:**\n"
+                    f"Навайту ан асума совма шаҳри рамазона минал фажри илал мағриби, холисан лиллаҳи таъала. Аллоҳу акбар.\n"
+                    f"_Маъноси: Рамазон ойининг рўзасини субҳдан то кун ботгунча холис Аллоҳ таоло учун тутишни ният қилдим. Аллоҳ буюкдир._\n\n"
+                    f"🤲 **Ифторлик (Оғиз очиш) дуоси:**\n"
+                    f"Аллоҳумма лака сумту ва бика ааманту ва аълайка таваккалту ва аълаа ризқика афтарту, фағфирлий ма қоддамту ва маа аххорту. Бироҳматика я арҳамар роҳимийн.\n"
+                    f"_Маъноси: Эй Аллоҳ, ушбу рўзамни Сен учун тутдим ва Сенга иймон келтирдим ва Сенга таваккал қилдим ва берган ризқинг билан ифтор қилдим. Эй меҳрибонларнинг энг меҳрибони, менинг аввалги ва кейинги гуноҳларимни мағфират қилгил._\n\n"
+                    f"👉 @al\\_qurani\\_karim\\_bot")
+        await message.answer(text, parse_mode="Markdown")
+    except Exception:
+        log.exception("Namoz vaqtlari tugmasi")
+        await message.answer("❌ Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring." if script == 'latin'
+                             else "❌ Хатолик юз берди. Бироздан кейин қайта уриниб кўринг.")
 
 @router.message(F.text.in_({"✨ Kun oyati", "✨ Кун ояти"}))
 async def daily_verse_handler(message: Message):
@@ -525,8 +511,10 @@ async def play_audio_callback(call: CallbackQuery):
                     await call.message.answer_audio(audio=audio_url, caption=caption, parse_mode="Markdown")
                 else:
                     await call.message.answer("Audio topilmadi." if script == 'latin' else "Аудио топилмади.")
-    except Exception as e:
-        await call.message.answer(f"Xato: {e}")
+    except Exception:
+        log.exception("Oyat audiosi")
+        await call.message.answer("❌ Audioni yuborib bo'lmadi. Birozdan keyin qayta urinib ko'ring." if script == 'latin'
+                                  else "❌ Аудиони юбориб бўлмади. Бироздан кейин қайта уриниб кўринг.")
 
 @router.message(F.text.in_({"🤲 Duolar", "🤲 Дуолар"}))
 async def duas_menu_handler(message: Message):
@@ -709,8 +697,10 @@ async def qibla_handler(message: Message):
                     f"👉 @al\\_qurani\\_karim\\_bot")
             
         await message.answer(text, parse_mode="Markdown", disable_web_page_preview=True)
-    except Exception as e:
-        await message.answer(f"Xatolik: {e}")
+    except Exception:
+        log.exception("Qibla")
+        await message.answer("❌ Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring." if script == 'latin'
+                             else "❌ Хатолик юз берди. Бироздан кейин қайта уриниб кўринг.")
 
 # === ZAKOT KALKULYATORI ===
 
@@ -925,5 +915,7 @@ async def search_verses_handler(message: Message):
             await message.answer(text, reply_markup=kb, parse_mode="Markdown")
         except TelegramBadRequest:
             await message.answer(_plain_search_text(text), reply_markup=kb)
-    except Exception as e:
-        await message.answer(f"Xatolik (Qidiruv): {e}")
+    except Exception:
+        log.exception("Qidiruv")
+        await message.answer("❌ Qidiruvda xatolik. Boshqacha yozib ko'ring." if (await get_user_script(message.from_user.id)) == 'latin'
+                             else "❌ Қидирувда хатолик. Бошқача ёзиб кўринг.")

@@ -2,7 +2,6 @@ import asyncio
 import logging
 import datetime
 from zoneinfo import ZoneInfo
-import aiohttp
 import aiosqlite
 import os
 from aiogram import Bot, Dispatcher
@@ -10,9 +9,12 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, Teleg
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from config import BOT_TOKEN, DB_PATH, USER_DB_PATH, PRAYER_NAMES
 from handlers import start, xatm, feedback
-from database.db_manager import init_user_db, get_xatm_reminder_candidates, update_xatm_plan
+from database.db_manager import (init_user_db, get_xatm_reminder_candidates, update_xatm_plan,
+                                 mark_user_blocked, unblock_user, get_blocked_ids)
+import prayer_times as PT
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)  # har daqiqadagi "job executed" yozuvlari kerak emas
 log = logging.getLogger("main")
 
 # TOSHKEN VAQTINI QAT'IY BELGILASH
@@ -30,10 +32,8 @@ XATM_WINDOW_HOURS = 3
 # Shuncha eslatmaga javob bo'lmasa, "davom etamizmi?" deb so'raladi
 XATM_MAX_UNANSWERED = 3
 
-location_cache = {}      # loc_key -> {"date": "DD-MM-YYYY" (mahalliy sana), "timings": {...}, "timezone": "..."}
-location_tz = {}         # loc_key -> vaqt mintaqasi
-location_retry_at = {}   # loc_key -> API xato bergandan keyin qayta urinish vaqti
 sent_by_date = {}        # mahalliy sana -> {(user_id, prayer_key)}
+blocked_ids = set()      # botni bloklaganlar: ularga xabar yuborilmaydi (bazada users.blocked = 1)
 
 STARTED_AT = datetime.datetime.now(datetime.timezone.utc)
 send_queue: asyncio.Queue = None
@@ -51,8 +51,17 @@ async def message_sender(bot: Bot):
                     break
                 except TelegramRetryAfter as e:
                     await asyncio.sleep(e.retry_after + 1)
-                except (TelegramForbiddenError, TelegramBadRequest):
-                    break  # botni bloklagan yoki chat yo'q
+                except TelegramForbiddenError:
+                    # Botni bloklagan: keyingi xabarlar unga yuborilmaydi (Telegram limitini band qilmasin).
+                    # Botga qaytib yozsa, belgi o'zi olinadi (unblock_middleware)
+                    blocked_ids.add(chat_id)
+                    try:
+                        await mark_user_blocked(chat_id)
+                    except Exception as e:
+                        log.warning("Bloklangan deb belgilab bo'lmadi (%s): %s", chat_id, e)
+                    break
+                except TelegramBadRequest:
+                    break  # chat yo'q
                 except Exception as e:
                     log.warning("Xabar yuborilmadi (%s): %s", chat_id, e)
                     break
@@ -61,58 +70,16 @@ async def message_sender(bot: Bot):
         await asyncio.sleep(1 / SEND_RATE_PER_SECOND)
 
 
-def _parse_timings(data):
-    raw_timings = data['data']['timings']
-    timings = {k: v.split(" ")[0][:5] for k, v in raw_timings.items()}
-    m_time = datetime.datetime.strptime(timings['Maghrib'], "%H:%M")
-    m_time += datetime.timedelta(minutes=5)
-    timings['Maghrib'] = m_time.strftime("%H:%M")
-    return timings
-
-
-async def fetch_timings(session, loc_key, lat, lon):
-    """Joylashuv uchun BUGUNGI (mahalliy sana bo'yicha) namoz vaqtlari. Keshlanadi."""
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    tz_name = location_tz.get(loc_key)
-    local_date = datetime.datetime.now(ZoneInfo(tz_name)).strftime("%d-%m-%Y") if tz_name else None
-
-    cached = location_cache.get(loc_key)
-    if cached and local_date and cached['date'] == local_date:
-        return cached
-    if location_retry_at.get(loc_key, now_utc) > now_utc:
-        return None
-
-    params = f"latitude={lat}&longitude={lon}&method=99&methodSettings=15.5,null,15&school=1"
-    try:
-        for _ in range(2):
-            path = f"timings/{local_date}" if local_date else "timings"
-            async with session.get(f"https://api.aladhan.com/v1/{path}?{params}",
-                                   timeout=aiohttp.ClientTimeout(total=10)) as response:
-                if response.status == 429:
-                    # Aladhan so'rovlar chegarasi — tez orada qayta urinamiz
-                    location_retry_at[loc_key] = now_utc + datetime.timedelta(minutes=1)
-                    log.info("Aladhan 429 (%s) — 1 daqiqadan keyin qayta urinamiz", loc_key)
-                    return None
-                if response.status != 200:
-                    raise RuntimeError(f"HTTP {response.status}")
-                data = await response.json()
-            await asyncio.sleep(0.3)  # API'ni ketma-ket so'rovlar bilan bosmaslik uchun
-            tz_name = data['data']['meta']['timezone']
-            location_tz[loc_key] = tz_name
-            entry = {
-                "date": data['data']['date']['gregorian']['date'],
-                "timings": _parse_timings(data),
-                "timezone": tz_name,
-            }
-            real_local_date = datetime.datetime.now(ZoneInfo(tz_name)).strftime("%d-%m-%Y")
-            if entry["date"] == real_local_date:
-                location_cache[loc_key] = entry
-                return entry
-            local_date = real_local_date  # birinchi so'rov boshqa kun uchun qaytdi — aniq sana bilan qayta so'raymiz
-    except Exception as e:
-        log.warning("Namoz vaqtini olib bo'lmadi (%s): %s", loc_key, e)
-        location_retry_at[loc_key] = now_utc + datetime.timedelta(minutes=5)
-    return None
+async def unblock_middleware(handler, event, data):
+    """Botni bloklagan foydalanuvchi qaytib yozsa yoki tugma bossa, unga yana xabar yuboriladi."""
+    user = data.get("event_from_user")
+    if user is not None and user.id in blocked_ids:
+        blocked_ids.discard(user.id)
+        try:
+            await unblock_user(user.id)
+        except Exception as e:
+            log.warning("Blok belgisini olib bo'lmadi (%s): %s", user.id, e)
+    return await handler(event, data)
 
 
 def _prayer_message(p_names, script):
@@ -128,24 +95,21 @@ async def check_and_send_prayer_notifications(bot: Bot):
         async with aiosqlite.connect(USER_DB_PATH) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute("SELECT user_id, latitude, longitude, script, notify_off FROM users "
-                                  "WHERE latitude IS NOT NULL AND COALESCE(notify_enabled, 1) != 0") as cursor:
+                                  "WHERE latitude IS NOT NULL AND COALESCE(notify_enabled, 1) != 0 "
+                                  "AND COALESCE(blocked, 0) = 0") as cursor:
                 users = await cursor.fetchall()
 
         if not users:
             return
 
-        # Bir xil joydagilarni guruhlaymiz: API'ga har joy uchun bitta so'rov
+        # Bir xil joydagilarni guruhlaymiz: API'ga har joy uchun bitta so'rov (kesh prayer_times'da)
         by_loc = {}
         for user in users:
-            loc_key = f"{round(user['latitude'], 2)}_{round(user['longitude'], 2)}"
-            by_loc.setdefault(loc_key, []).append(user)
+            by_loc.setdefault(PT.loc_key(user['latitude'], user['longitude']), []).append(user)
 
-        sem = asyncio.Semaphore(2)  # Aladhan ko'p parallel so'rovga 429 qaytaradi
-        async with aiohttp.ClientSession() as session:
-            async def _load(key, first_user):
-                async with sem:
-                    return key, await fetch_timings(session, key, first_user['latitude'], first_user['longitude'])
-            results = await asyncio.gather(*(_load(k, v[0]) for k, v in by_loc.items()))
+        async def _load(key):
+            return key, await PT.fetch_timings(key)
+        results = await asyncio.gather(*(_load(k) for k in by_loc))
 
         skip_before = STARTED_AT - datetime.timedelta(minutes=2)  # qayta ishga tushganda takror yubormaslik uchun
         for loc_key, entry in results:
@@ -189,7 +153,8 @@ async def check_and_send_juma_notifications(bot: Bot):
 
         async with aiosqlite.connect(USER_DB_PATH) as db:
             db.row_factory = aiosqlite.Row
-            async with db.execute("SELECT user_id, script FROM users WHERE COALESCE(notify_enabled, 1) != 0") as cursor:
+            async with db.execute("SELECT user_id, script FROM users WHERE COALESCE(notify_enabled, 1) != 0 "
+                                  "AND COALESCE(blocked, 0) = 0") as cursor:
                 users = await cursor.fetchall()
 
         if not users:
@@ -239,23 +204,18 @@ async def check_and_send_xatm_reminders(bot: Bot):
             return
 
         # Joylashuvi bor foydalanuvchilar uchun vaqt mintaqasi va namoz vaqtlari (kesh bilan)
-        by_loc = {}
-        for plan in plans:
-            if plan['latitude'] is not None:
-                by_loc.setdefault(f"{round(plan['latitude'], 2)}_{round(plan['longitude'], 2)}", plan)
-        sem = asyncio.Semaphore(2)
-        async with aiohttp.ClientSession() as session:
-            async def _load(key, plan):
-                async with sem:
-                    return key, await fetch_timings(session, key, plan['latitude'], plan['longitude'])
-            entries = dict(await asyncio.gather(*(_load(k, p) for k, p in by_loc.items())))
+        keys = {PT.loc_key(p['latitude'], p['longitude']) for p in plans if p['latitude'] is not None}
+
+        async def _load(key):
+            return key, await PT.fetch_timings(key)
+        entries = dict(await asyncio.gather(*(_load(k) for k in keys)))
 
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         for plan in plans:
             timings = None
             tz = TASHKENT_TZ
             if plan['latitude'] is not None:
-                entry = entries.get(f"{round(plan['latitude'], 2)}_{round(plan['longitude'], 2)}")
+                entry = entries.get(PT.loc_key(plan['latitude'], plan['longitude']))
                 if not entry:
                     continue  # API javob bermadi — keyingi daqiqada qayta urinamiz
                 tz, timings = ZoneInfo(entry['timezone']), entry['timings']
@@ -305,6 +265,8 @@ async def main():
 
     os.makedirs(os.path.dirname(USER_DB_PATH), exist_ok=True)
     await init_user_db()
+    blocked_ids.update(await get_blocked_ids())
+    dp.update.outer_middleware(unblock_middleware)
 
     send_queue = asyncio.Queue()
     sender_task = asyncio.create_task(message_sender(bot))
