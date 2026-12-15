@@ -12,6 +12,7 @@ from handlers import start, xatm, feedback
 from database.db_manager import (init_user_db, get_xatm_reminder_candidates, update_xatm_plan,
                                  mark_user_blocked, unblock_user, get_blocked_ids)
 import prayer_times as PT
+from webapi import start_api
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("apscheduler").setLevel(logging.WARNING)  # har daqiqadagi "job executed" yozuvlari kerak emas
@@ -282,11 +283,20 @@ async def main():
                       max_instances=1, coalesce=True, misfire_grace_time=600)
     scheduler.start()
 
+    # Mini App uchun API (xatm rejasi). Ishga tushmasa ham bot ishlayveradi
+    api_runner = None
+    try:
+        api_runner = await start_api()
+    except Exception:
+        log.exception("Mini App API ishga tushmadi")
+
     print("🚀 Bot muvaffaqiyatli ishga tushdi!")
     try:
         await dp.start_polling(bot)
     finally:
         sender_task.cancel()
+        if api_runner:
+            await api_runner.cleanup()
 
 
 if __name__ == "__main__":
